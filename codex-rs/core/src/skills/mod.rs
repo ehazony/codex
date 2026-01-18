@@ -1,4 +1,5 @@
 pub mod injection;
+pub mod events;
 pub mod loader;
 pub mod manager;
 pub mod model;

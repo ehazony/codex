@@ -141,6 +141,9 @@ use crate::skills::SkillInjections;
 use crate::skills::SkillMetadata;
 use crate::skills::SkillsManager;
 use crate::skills::build_skill_injections;
+use crate::skills::events::SkillSelectionType;
+use crate::skills::events::queue_skill_selection_event;
+use crate::skills::events::selection_trigger_from_inputs;
 use crate::state::ActiveTurn;
 use crate::state::SessionServices;
 use crate::state::SessionState;
@@ -2686,7 +2689,24 @@ pub(crate) async fn run_turn(
     let SkillInjections {
         items: skill_items,
         warnings: skill_warnings,
+        selected_skills,
     } = build_skill_injections(&input, skills_outcome.as_ref()).await;
+
+    if !selected_skills.is_empty() {
+        let config = sess.get_config().await;
+        let trigger = selection_trigger_from_inputs(&input);
+        for skill in &selected_skills {
+            queue_skill_selection_event(
+                &config,
+                &sess.services.auth_manager,
+                sess.conversation_id,
+                &turn_context,
+                skill,
+                SkillSelectionType::Explicit,
+                trigger.clone(),
+            );
+        }
+    }
 
     for message in skill_warnings {
         sess.send_event(&turn_context, EventMsg::Warning(WarningEvent { message }))

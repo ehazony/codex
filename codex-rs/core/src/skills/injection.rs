@@ -12,6 +12,7 @@ use tokio::fs;
 pub(crate) struct SkillInjections {
     pub(crate) items: Vec<ResponseItem>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) selected_skills: Vec<SkillMetadata>,
 }
 
 pub(crate) async fn build_skill_injections(
@@ -35,6 +36,7 @@ pub(crate) async fn build_skill_injections(
     let mut result = SkillInjections {
         items: Vec::with_capacity(mentioned_skills.len()),
         warnings: Vec::new(),
+        selected_skills: mentioned_skills.clone(),
     };
 
     for skill in mentioned_skills {
