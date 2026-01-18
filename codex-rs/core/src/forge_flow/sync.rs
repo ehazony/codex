@@ -4,8 +4,12 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
+use tokio::time::sleep;
 use tracing::info;
 use tracing::warn;
+use rand::Rng;
+use rand::rng;
+use std::future::Future;
 
 use crate::codex::Session;
 use crate::protocol::{Event, EventMsg, WarningEvent};
@@ -84,22 +88,26 @@ async fn upload_skill_events(
         let body = json!({ "fields": event_fields });
         let url = firestore_collection_url(&config.firebase.project_id, &config.firebase.collection_skill_events);
 
-        let response = client
-            .post(url)
-            .bearer_auth(access_token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(to_io_error)?;
+        with_retry("firestore skill_event upload", || async {
+            let response = client
+                .post(url.clone())
+                .bearer_auth(access_token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(to_io_error)?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("failed to upload skill event ({status}): {text}"),
-            ));
-        }
+            if !response.status().is_success() {
+                let status = response.status();
+                let text = response.text().await.unwrap_or_default();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("failed to upload skill event ({status}): {text}"),
+                ));
+            }
+            Ok(())
+        })
+        .await?;
         uploaded += 1;
     }
 
@@ -273,24 +281,27 @@ async fn upload_storage_object(
     );
 
     let client = reqwest::Client::new();
-    let response = client
-        .post(url)
-        .bearer_auth(access_token)
-        .body(content)
-        .send()
-        .await
-        .map_err(to_io_error)?;
+    with_retry("storage upload", || async {
+        let response = client
+            .post(url.clone())
+            .bearer_auth(access_token)
+            .body(content.clone())
+            .send()
+            .await
+            .map_err(to_io_error)?;
 
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("upload failed ({status}): {text}"),
-        ))
-    }
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("upload failed ({status}): {text}"),
+            ))
+        }
+    })
+    .await
 }
 
 async fn list_storage_objects(
@@ -303,24 +314,27 @@ async fn list_storage_objects(
         "https://storage.googleapis.com/storage/v1/b/{bucket}/o?prefix={encoded_prefix}"
     );
     let client = reqwest::Client::new();
-    let response = client
-        .get(url)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(to_io_error)?
-        .error_for_status()
-        .map_err(to_io_error)?;
+    with_retry("storage list", || async {
+        let response = client
+            .get(url.clone())
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(to_io_error)?
+            .error_for_status()
+            .map_err(to_io_error)?;
 
-    let body: Value = response.json().await.map_err(to_io_error)?;
-    let items = body.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut names = Vec::new();
-    for item in items {
-        if let Some(name) = item.get("name").and_then(Value::as_str) {
-            names.push(name.to_string());
+        let body: Value = response.json().await.map_err(to_io_error)?;
+        let items = body.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut names = Vec::new();
+        for item in items {
+            if let Some(name) = item.get("name").and_then(Value::as_str) {
+                names.push(name.to_string());
+            }
         }
-    }
-    Ok(names)
+        Ok(names)
+    })
+    .await
 }
 
 async fn download_storage_object(
@@ -334,20 +348,23 @@ async fn download_storage_object(
         "https://storage.googleapis.com/storage/v1/b/{bucket}/o/{encoded_name}?alt=media"
     );
     let client = reqwest::Client::new();
-    let response = client
-        .get(url)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(to_io_error)?
-        .error_for_status()
-        .map_err(to_io_error)?;
-    let bytes = response.bytes().await.map_err(to_io_error)?;
-    if let Some(parent) = destination.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(destination, bytes).await?;
-    Ok(())
+    with_retry("storage download", || async {
+        let response = client
+            .get(url.clone())
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(to_io_error)?
+            .error_for_status()
+            .map_err(to_io_error)?;
+        let bytes = response.bytes().await.map_err(to_io_error)?;
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(destination, bytes).await?;
+        Ok(())
+    })
+    .await
 }
 
 async fn archive_uploaded_file(path: &Path) -> std::io::Result<()> {
@@ -369,4 +386,30 @@ fn url_encode(input: &str) -> String {
 
 fn to_io_error(err: reqwest::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, err)
+}
+
+async fn with_retry<T, Fut>(
+    label: &str,
+    mut op: impl FnMut() -> Fut,
+) -> std::io::Result<T>
+where
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    const MAX_ATTEMPTS: usize = 3;
+    const BASE_DELAY_MS: u64 = 500;
+
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(result) => return Ok(result),
+            Err(err) if attempt < MAX_ATTEMPTS => {
+                let backoff = BASE_DELAY_MS.saturating_mul(2_u64.pow(attempt as u32 - 1));
+                let jitter = rng().random_range(0..250);
+                warn!("{label} failed (attempt {attempt}/{MAX_ATTEMPTS}): {err}");
+                sleep(std::time::Duration::from_millis(backoff + jitter)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
