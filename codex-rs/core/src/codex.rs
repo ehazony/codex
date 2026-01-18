@@ -19,6 +19,7 @@ use crate::compact::should_use_remote_compact_task;
 use crate::compact_remote::run_inline_remote_auto_compact_task;
 use crate::cu::CuContext;
 use crate::cu_cache::CuCacheContext;
+use crate::forge_flow::sync::spawn_startup_sync;
 use crate::exec_policy::ExecPolicyManager;
 use crate::features::Feature;
 use crate::features::Features;
@@ -791,6 +792,8 @@ impl Session {
 
         // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
         sess.record_initial_history(initial_history).await;
+
+        spawn_startup_sync(Arc::clone(&sess));
 
         Ok(sess)
     }
