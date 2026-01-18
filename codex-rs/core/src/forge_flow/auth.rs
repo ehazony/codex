@@ -11,7 +11,8 @@ use tokio::time::sleep;
 use crate::protocol::{Event, EventMsg, WarningEvent};
 use crate::codex::{INITIAL_SUBMIT_ID, Session};
 
-use super::config::{AuthConfig, ForgeFlowConfig, credentials_path};
+use super::config::AuthConfig;
+use super::config::ForgeFlowConfig;
 use super::credentials::{ForgeFlowCredentials, load as load_credentials, save as save_credentials};
 
 const DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
@@ -44,11 +45,12 @@ struct TokenResponse {
 
 pub(crate) async fn ensure_credentials(
     config: &ForgeFlowConfig,
+    credentials_path: &std::path::Path,
     sess: &Session,
 ) -> std::io::Result<ForgeFlowCredentials> {
     let now_ts = OffsetDateTime::now_utc().unix_timestamp();
-    let path = credentials_path();
-    let mut credentials = load_credentials(&path).await?.unwrap_or_else(|| ForgeFlowCredentials {
+    let mut credentials =
+        load_credentials(credentials_path).await?.unwrap_or_else(|| ForgeFlowCredentials {
         access_token: None,
         refresh_token: None,
         expires_at: None,
@@ -65,7 +67,7 @@ pub(crate) async fn ensure_credentials(
     if credentials.refresh_token.is_some() {
         if let Ok(updated) = refresh_token(&config.auth, &credentials).await {
             credentials = merge_credentials(credentials, updated);
-            save_credentials(&path, &credentials).await?;
+            save_credentials(credentials_path, &credentials).await?;
             return Ok(credentials);
         }
     }
@@ -90,7 +92,7 @@ pub(crate) async fn ensure_credentials(
         }
     }
 
-    save_credentials(&path, &merged).await?;
+    save_credentials(credentials_path, &merged).await?;
     Ok(merged)
 }
 

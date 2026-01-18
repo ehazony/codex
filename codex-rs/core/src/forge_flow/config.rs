@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -38,8 +39,8 @@ pub(crate) struct AuthConfig {
     pub(crate) oauth_scopes: Vec<String>,
 }
 
-pub(crate) fn load() -> std::io::Result<Option<ForgeFlowConfig>> {
-    let path = config_path();
+pub(crate) fn load_for_repo(repo_root: &Path) -> std::io::Result<Option<ForgeFlowConfig>> {
+    let path = config_path_for_repo(repo_root);
     if !path.exists() {
         return Ok(None);
     }
@@ -49,17 +50,16 @@ pub(crate) fn load() -> std::io::Result<Option<ForgeFlowConfig>> {
     Ok(Some(config))
 }
 
-pub(crate) fn config_dir() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".forge-flow")
+pub(crate) fn config_dir_for_repo(repo_root: &Path) -> PathBuf {
+    repo_root.join(".forge-flow")
 }
 
-pub(crate) fn config_path() -> PathBuf {
-    config_dir().join("config.toml")
+pub(crate) fn config_path_for_repo(repo_root: &Path) -> PathBuf {
+    config_dir_for_repo(repo_root).join("config.toml")
 }
 
-pub(crate) fn credentials_path() -> PathBuf {
-    config_dir().join("credentials.json")
+pub(crate) fn credentials_path_for_repo(repo_root: &Path) -> PathBuf {
+    config_dir_for_repo(repo_root).join("credentials.json")
 }
 
 fn default_bucket() -> String {

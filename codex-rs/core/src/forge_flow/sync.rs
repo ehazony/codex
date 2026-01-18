@@ -17,6 +17,7 @@ use crate::codex::INITIAL_SUBMIT_ID;
 
 use super::auth::ensure_credentials;
 use super::config::ForgeFlowConfig;
+use crate::git_info::get_git_repo_root;
 
 pub(crate) fn spawn_startup_sync(sess: std::sync::Arc<Session>) {
     tokio::spawn(async move {
@@ -27,11 +28,24 @@ pub(crate) fn spawn_startup_sync(sess: std::sync::Arc<Session>) {
 }
 
 async fn run_startup_sync(sess: &std::sync::Arc<Session>) -> std::io::Result<()> {
-    let Some(config) = super::config::load()? else {
+    let cwd = sess.get_config().await.cwd.clone();
+    let Some(repo_root) = get_git_repo_root(&cwd) else {
+        sess.send_event_raw(Event {
+            id: INITIAL_SUBMIT_ID.to_owned(),
+            msg: EventMsg::Warning(WarningEvent {
+                message: "Forge Flow sync skipped: repo root not found.".to_string(),
+            }),
+        })
+        .await;
         return Ok(());
     };
 
-    let credentials = ensure_credentials(&config, sess).await?;
+    let Some(config) = super::config::load_for_repo(&repo_root)? else {
+        return Ok(());
+    };
+    let credentials_path = super::config::credentials_path_for_repo(&repo_root);
+
+    let credentials = ensure_credentials(&config, &credentials_path, sess).await?;
     let access_token = match credentials.access_token.as_ref() {
         Some(token) if !token.is_empty() => token.clone(),
         _ => {
