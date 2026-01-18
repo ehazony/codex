@@ -18,6 +18,7 @@ use crate::compact::run_inline_auto_compact_task;
 use crate::compact::should_use_remote_compact_task;
 use crate::compact_remote::run_inline_remote_auto_compact_task;
 use crate::cu::CuContext;
+use crate::cu_cache::CuCacheContext;
 use crate::exec_policy::ExecPolicyManager;
 use crate::features::Feature;
 use crate::features::Features;
@@ -1354,6 +1355,7 @@ impl Session {
         items: &[ResponseItem],
     ) {
         self.record_into_history(items, turn_context).await;
+        self.persist_cu_cache_entries(turn_context, items).await;
         self.persist_rollout_response_items(items).await;
         self.send_raw_response_items(turn_context, items).await;
     }
@@ -1428,6 +1430,18 @@ impl Session {
             .map(RolloutItem::ResponseItem)
             .collect();
         self.persist_rollout_items(&rollout_items).await;
+    }
+
+    async fn persist_cu_cache_entries(&self, turn_context: &TurnContext, items: &[ResponseItem]) {
+        let config = self.get_config().await;
+        let session_id = self.conversation_id;
+        let context = CuCacheContext::from_turn_context(turn_context);
+
+        if let Err(err) =
+            crate::cu_cache::append_entries(&config, session_id, &context, items).await
+        {
+            warn!("failed to append CU cache entries: {err}");
+        }
     }
 
     pub fn enabled(&self, feature: Feature) -> bool {
