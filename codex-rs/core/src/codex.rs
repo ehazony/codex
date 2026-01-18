@@ -17,6 +17,7 @@ use crate::compact;
 use crate::compact::run_inline_auto_compact_task;
 use crate::compact::should_use_remote_compact_task;
 use crate::compact_remote::run_inline_remote_auto_compact_task;
+use crate::cu::CuContext;
 use crate::exec_policy::ExecPolicyManager;
 use crate::features::Feature;
 use crate::features::Features;
@@ -378,6 +379,7 @@ impl Codex {
 /// A session has at most 1 running task at a time, and can be interrupted by user input.
 pub(crate) struct Session {
     pub(crate) conversation_id: ThreadId,
+    cu_context: CuContext,
     tx_event: Sender<Event>,
     agent_status: watch::Sender<AgentStatus>,
     state: Mutex<SessionState>,
@@ -399,6 +401,8 @@ pub(crate) struct TurnContext {
     /// the model as well as sandbox policies are resolved against this path
     /// instead of `std::env::current_dir()`.
     pub(crate) cwd: PathBuf,
+    pub(crate) cu_id: String,
+    pub(crate) cu_title: String,
     pub(crate) developer_instructions: Option<String>,
     pub(crate) base_instructions: Option<String>,
     pub(crate) compact_prompt: Option<String>,
@@ -522,6 +526,7 @@ impl Session {
         per_turn_config: Config,
         model_info: ModelInfo,
         conversation_id: ThreadId,
+        cu_context: &CuContext,
         sub_id: String,
     ) -> TurnContext {
         let otel_manager = otel_manager.clone().with_model(
@@ -552,6 +557,8 @@ impl Session {
             sub_id,
             client,
             cwd: session_configuration.cwd.clone(),
+            cu_id: cu_context.id.clone(),
+            cu_title: cu_context.title.clone(),
             developer_instructions: session_configuration.developer_instructions.clone(),
             base_instructions: session_configuration.base_instructions.clone(),
             compact_prompt: session_configuration.compact_prompt.clone(),
@@ -718,8 +725,11 @@ impl Session {
             agent_control,
         };
 
+        let cu_context = CuContext::new(conversation_id, &session_configuration.cwd);
+
         let sess = Arc::new(Session {
             conversation_id,
+            cu_context,
             tx_event: tx_event.clone(),
             agent_status,
             state: Mutex::new(state),
@@ -993,6 +1003,7 @@ impl Session {
             per_turn_config,
             model_info,
             self.conversation_id,
+            &self.cu_context,
             sub_id,
         );
         if let Some(final_schema) = final_output_json_schema {
@@ -2587,6 +2598,8 @@ async fn spawn_review_thread(
         sandbox_policy: parent_turn_context.sandbox_policy.clone(),
         shell_environment_policy: parent_turn_context.shell_environment_policy.clone(),
         cwd: parent_turn_context.cwd.clone(),
+        cu_id: parent_turn_context.cu_id.clone(),
+        cu_title: parent_turn_context.cu_title.clone(),
         final_output_json_schema: None,
         codex_linux_sandbox_exe: parent_turn_context.codex_linux_sandbox_exe.clone(),
         tool_call_gate: Arc::new(ReadinessFlag::new()),
@@ -3893,6 +3906,7 @@ mod tests {
 
         let state = SessionState::new(session_configuration.clone());
         let skills_manager = Arc::new(SkillsManager::new(config.codex_home.clone()));
+        let cu_context = CuContext::new(conversation_id, &session_configuration.cwd);
 
         let services = SessionServices {
             mcp_connection_manager: Arc::new(RwLock::new(McpConnectionManager::default())),
@@ -3919,11 +3933,13 @@ mod tests {
             per_turn_config,
             model_info,
             conversation_id,
+            &cu_context,
             "turn_id".to_string(),
         );
 
         let session = Session {
             conversation_id,
+            cu_context,
             tx_event,
             agent_status: agent_status_tx,
             state: Mutex::new(state),
@@ -3993,6 +4009,7 @@ mod tests {
 
         let state = SessionState::new(session_configuration.clone());
         let skills_manager = Arc::new(SkillsManager::new(config.codex_home.clone()));
+        let cu_context = CuContext::new(conversation_id, &session_configuration.cwd);
 
         let services = SessionServices {
             mcp_connection_manager: Arc::new(RwLock::new(McpConnectionManager::default())),
@@ -4019,11 +4036,13 @@ mod tests {
             per_turn_config,
             model_info,
             conversation_id,
+            &cu_context,
             "turn_id".to_string(),
         ));
 
         let session = Arc::new(Session {
             conversation_id,
+            cu_context,
             tx_event,
             agent_status: agent_status_tx,
             state: Mutex::new(state),

@@ -131,7 +131,7 @@ pub(crate) fn queue_skill_selection_event(
         cwd: turn_context.cwd.clone(),
         repo_root,
         repo_name,
-        cu_id: None,
+        cu_id: Some(turn_context.cu_id.clone()),
     };
     tokio::spawn(async move {
         let version_info = compute_skill_version(&codex_home, &skill).await;
