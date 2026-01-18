@@ -774,6 +774,46 @@ fn create_read_file_tool() -> ToolSpec {
     })
 }
 
+fn create_select_skill_tool() -> ToolSpec {
+    let properties = BTreeMap::from([
+        (
+            "name".to_string(),
+            JsonSchema::String {
+                description: Some("Skill name to select.".to_string()),
+            },
+        ),
+        (
+            "path".to_string(),
+            JsonSchema::String {
+                description: Some(
+                    "Optional absolute path to the SKILL.md file to disambiguate duplicates."
+                        .to_string(),
+                ),
+            },
+        ),
+        (
+            "trigger".to_string(),
+            JsonSchema::String {
+                description: Some(
+                    "Optional user prompt or reason for selecting the skill.".to_string(),
+                ),
+            },
+        ),
+    ]);
+
+    ToolSpec::Function(ResponsesApiTool {
+        name: "select_skill".to_string(),
+        description: "Selects a skill for implicit invocation and returns its instructions."
+            .to_string(),
+        strict: false,
+        parameters: JsonSchema::Object {
+            properties,
+            required: Some(vec!["name".to_string()]),
+            additional_properties: Some(false.into()),
+        },
+    })
+}
+
 fn create_list_dir_tool() -> ToolSpec {
     let properties = BTreeMap::from([
         (
@@ -1140,6 +1180,7 @@ pub(crate) fn build_specs(
     use crate::tools::handlers::McpResourceHandler;
     use crate::tools::handlers::PlanHandler;
     use crate::tools::handlers::ReadFileHandler;
+    use crate::tools::handlers::SelectSkillHandler;
     use crate::tools::handlers::ShellCommandHandler;
     use crate::tools::handlers::ShellHandler;
     use crate::tools::handlers::TestSyncHandler;
@@ -1157,6 +1198,7 @@ pub(crate) fn build_specs(
     let mcp_handler = Arc::new(McpHandler);
     let mcp_resource_handler = Arc::new(McpResourceHandler);
     let shell_command_handler = Arc::new(ShellCommandHandler);
+    let select_skill_handler = Arc::new(SelectSkillHandler);
 
     match &config.shell_type {
         ConfigShellToolType::Default => {
@@ -1196,6 +1238,9 @@ pub(crate) fn build_specs(
 
     builder.push_spec(PLAN_TOOL.clone());
     builder.register_handler("update_plan", plan_handler);
+
+    builder.push_spec(create_select_skill_tool());
+    builder.register_handler("select_skill", select_skill_handler);
 
     if let Some(apply_patch_tool_type) = &config.apply_patch_tool_type {
         match apply_patch_tool_type {
