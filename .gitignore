@@ -87,7 +87,9 @@ CHANGELOG.ignore.md
 .direnv
 .envrc
 
+# forge flow (local)
+.forge-flow/
+
 # Python bytecode files
 __pycache__/
 *.pyc
-

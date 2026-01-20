@@ -17,6 +17,7 @@ use super::credentials::{ForgeFlowCredentials, load as load_credentials, save as
 
 const DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 
 #[derive(Debug, Deserialize)]
 struct DeviceCodeResponse {
@@ -41,6 +42,23 @@ struct TokenResponse {
     error: Option<String>,
     #[serde(default)]
     error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdcAuthorizedUser {
+    client_id: String,
+    client_secret: String,
+    refresh_token: String,
+    #[serde(rename = "type", default)]
+    creds_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserInfoResponse {
+    #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 pub(crate) async fn ensure_credentials(
@@ -72,6 +90,12 @@ pub(crate) async fn ensure_credentials(
         }
     }
 
+    if let Some(updated) = refresh_from_adc(&config.auth).await? {
+        credentials = merge_credentials(credentials, updated);
+        save_credentials(credentials_path, &credentials).await?;
+        return Ok(credentials);
+    }
+
     let device = request_device_code(&config.auth).await?;
     let message = build_device_message(&device);
     sess.send_event_raw(Event {
@@ -94,6 +118,87 @@ pub(crate) async fn ensure_credentials(
 
     save_credentials(credentials_path, &merged).await?;
     Ok(merged)
+}
+
+async fn refresh_from_adc(auth: &AuthConfig) -> std::io::Result<Option<ForgeFlowCredentials>> {
+    let Some(path) = adc_default_path() else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let contents = std::fs::read_to_string(&path)?;
+    let creds = match serde_json::from_str::<AdcAuthorizedUser>(&contents) {
+        Ok(creds) => creds,
+        Err(_) => return Ok(None),
+    };
+
+    if matches!(creds.creds_type.as_deref(), Some(t) if t != "authorized_user") {
+        return Ok(None);
+    }
+
+    let client = reqwest::Client::new();
+    let scope = auth.oauth_scopes.join(" ");
+    let mut payload = HashMap::new();
+    payload.insert("client_id", creds.client_id.as_str());
+    payload.insert("client_secret", creds.client_secret.as_str());
+    payload.insert("refresh_token", creds.refresh_token.as_str());
+    payload.insert("grant_type", "refresh_token");
+    payload.insert("scope", scope.as_str());
+
+    let response = client
+        .post(TOKEN_URL)
+        .form(&payload)
+        .send()
+        .await
+        .map_err(to_io_error)?
+        .error_for_status()
+        .map_err(to_io_error)?
+        .json::<TokenResponse>()
+        .await
+        .map_err(to_io_error)?;
+
+    let mut credentials = token_response_to_credentials(response)?;
+    if let Some(id_token) = credentials.id_token.clone() {
+        let (sub, email) = decode_id_token(&id_token);
+        credentials.user_id = sub;
+        credentials.user_email = email;
+    }
+    if let Some(access_token) = credentials.access_token.as_ref() {
+        if let Ok((sub, email)) = fetch_user_info(access_token).await {
+            if credentials.user_id.is_none() {
+                credentials.user_id = sub;
+            }
+            if credentials.user_email.is_none() {
+                credentials.user_email = email;
+            }
+        }
+    }
+
+    Ok(Some(credentials))
+}
+
+async fn fetch_user_info(access_token: &str) -> std::io::Result<(Option<String>, Option<String>)> {
+    let client = reqwest::Client::new();
+    let response = client
+        .get(USERINFO_URL)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(to_io_error)?
+        .error_for_status()
+        .map_err(to_io_error)?
+        .json::<UserInfoResponse>()
+        .await
+        .map_err(to_io_error)?;
+
+    Ok((response.sub, response.email))
+}
+
+fn adc_default_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join(".config/gcloud/application_default_credentials.json"))
 }
 
 async fn request_device_code(auth: &AuthConfig) -> std::io::Result<DeviceCodeResponse> {
@@ -241,6 +346,12 @@ fn merge_credentials(
     }
     if update.id_token.is_some() {
         existing.id_token = update.id_token;
+    }
+    if update.user_id.is_some() {
+        existing.user_id = update.user_id;
+    }
+    if update.user_email.is_some() {
+        existing.user_email = update.user_email;
     }
     existing
 }
