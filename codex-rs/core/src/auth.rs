@@ -29,7 +29,6 @@ use crate::token_data::KnownPlan as InternalKnownPlan;
 use crate::token_data::PlanType as InternalPlanType;
 use crate::token_data::TokenData;
 use crate::token_data::parse_id_token;
-use crate::util::try_parse_error_message;
 use codex_client::CodexHttpClient;
 use codex_protocol::account::PlanType as AccountPlanType;
 use serde_json::Value;
@@ -464,48 +463,48 @@ async fn try_refresh_token(
         .json(&refresh_request)
         .send()
         .await
-        .map_err(|err| RefreshTokenError::Transient(std::io::Error::other(err)))?;
+        .map_err(|_| {
+            RefreshTokenError::Transient(std::io::Error::other(
+                "Failed to send refresh token request",
+            ))
+        })?;
 
     let status = response.status();
     if status.is_success() {
-        let refresh_response = response
-            .json::<RefreshResponse>()
-            .await
-            .map_err(|err| RefreshTokenError::Transient(std::io::Error::other(err)))?;
+        let refresh_response = response.json::<RefreshResponse>().await.map_err(|_| {
+            RefreshTokenError::Transient(std::io::Error::other(format!(
+                "Failed to decode refresh token response: {status}"
+            )))
+        })?;
         Ok(refresh_response)
     } else {
         let body = response.text().await.unwrap_or_default();
-        tracing::error!("Failed to refresh token: {status}: {body}");
+        let error_code = extract_refresh_token_error_code(&body);
+        if let Some(error_code) = error_code {
+            tracing::error!(%status, oauth_error_code = error_code, "Failed to refresh token");
+        } else {
+            tracing::error!(%status, "Failed to refresh token");
+        }
         if status == StatusCode::UNAUTHORIZED {
-            let failed = classify_refresh_token_failure(&body);
+            let failed = classify_refresh_token_failure(error_code);
             Err(RefreshTokenError::Permanent(failed))
         } else {
-            let message = try_parse_error_message(&body);
-            Err(RefreshTokenError::Transient(std::io::Error::other(
-                format!("Failed to refresh token: {status}: {message}"),
-            )))
+            let message = match error_code {
+                Some(error_code) => format!("Failed to refresh token: {status}: {error_code}"),
+                None => format!("Failed to refresh token: {status}"),
+            };
+            Err(RefreshTokenError::Transient(std::io::Error::other(message)))
         }
     }
 }
 
-fn classify_refresh_token_failure(body: &str) -> RefreshTokenFailedError {
-    let code = extract_refresh_token_error_code(body);
-
-    let normalized_code = code.as_deref().map(str::to_ascii_lowercase);
-    let reason = match normalized_code.as_deref() {
+fn classify_refresh_token_failure(error_code: Option<&str>) -> RefreshTokenFailedError {
+    let reason = match error_code {
         Some("refresh_token_expired") => RefreshTokenFailedReason::Expired,
         Some("refresh_token_reused") => RefreshTokenFailedReason::Exhausted,
         Some("refresh_token_invalidated") => RefreshTokenFailedReason::Revoked,
         _ => RefreshTokenFailedReason::Other,
     };
-
-    if reason == RefreshTokenFailedReason::Other {
-        tracing::warn!(
-            backend_code = normalized_code.as_deref(),
-            backend_body = body,
-            "Encountered unknown 401 response while refreshing token"
-        );
-    }
 
     let message = match reason {
         RefreshTokenFailedReason::Expired => REFRESH_TOKEN_EXPIRED_MESSAGE.to_string(),
@@ -517,7 +516,7 @@ fn classify_refresh_token_failure(body: &str) -> RefreshTokenFailedError {
     RefreshTokenFailedError::new(reason, message)
 }
 
-fn extract_refresh_token_error_code(body: &str) -> Option<String> {
+fn extract_refresh_token_error_code(body: &str) -> Option<&'static str> {
     if body.trim().is_empty() {
         return None;
     }
@@ -526,21 +525,30 @@ fn extract_refresh_token_error_code(body: &str) -> Option<String> {
         return None;
     };
 
-    if let Some(error_value) = map.get("error") {
+    let code = if let Some(error_value) = map.get("error") {
         match error_value {
-            Value::Object(obj) => {
-                if let Some(code) = obj.get("code").and_then(Value::as_str) {
-                    return Some(code.to_string());
-                }
-            }
-            Value::String(code) => {
-                return Some(code.to_string());
-            }
-            _ => {}
+            Value::Object(obj) => obj.get("code").and_then(Value::as_str),
+            Value::String(code) => Some(code.as_str()),
+            _ => None,
         }
-    }
+    } else {
+        map.get("code").and_then(Value::as_str)
+    }?;
 
-    map.get("code").and_then(Value::as_str).map(str::to_string)
+    match code {
+        "invalid_request" => Some("invalid_request"),
+        "invalid_client" => Some("invalid_client"),
+        "invalid_grant" => Some("invalid_grant"),
+        "unauthorized_client" => Some("unauthorized_client"),
+        "unsupported_grant_type" => Some("unsupported_grant_type"),
+        "invalid_scope" => Some("invalid_scope"),
+        "server_error" => Some("server_error"),
+        "temporarily_unavailable" => Some("temporarily_unavailable"),
+        "refresh_token_expired" => Some("refresh_token_expired"),
+        "refresh_token_reused" => Some("refresh_token_reused"),
+        "refresh_token_invalidated" => Some("refresh_token_invalidated"),
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]

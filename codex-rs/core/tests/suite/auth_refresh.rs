@@ -21,6 +21,7 @@ use serde_json::json;
 use std::ffi::OsString;
 use std::sync::Arc;
 use tempfile::TempDir;
+use tracing_test::traced_test;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
@@ -29,6 +30,12 @@ use wiremock::matchers::path;
 
 const INITIAL_ACCESS_TOKEN: &str = "initial-access-token";
 const INITIAL_REFRESH_TOKEN: &str = "initial-refresh-token";
+const SECRET_RESPONSE_MARKERS: [&str; 4] = [
+    "planted-api-key-marker",
+    "planted-access-token-marker",
+    "planted-refresh-token-marker",
+    "planted-id-token-marker",
+];
 
 #[serial_test::serial(auth_refresh)]
 #[tokio::test]
@@ -289,6 +296,119 @@ async fn refresh_token_returns_transient_error_on_server_failure() -> Result<()>
         .get_token_data()
         .context("token data should remain cached")?;
     assert_eq!(cached, initial_tokens);
+
+    server.verify().await;
+    Ok(())
+}
+
+#[serial_test::serial(auth_refresh)]
+#[tokio::test(flavor = "current_thread")]
+#[traced_test]
+async fn refresh_server_error_does_not_expose_response_secrets() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "error": {
+                "code": format!("unrecognized-{}", SECRET_RESPONSE_MARKERS[0]),
+                "message": SECRET_RESPONSE_MARKERS[1],
+                "refresh_token": SECRET_RESPONSE_MARKERS[2],
+                "id_token": SECRET_RESPONSE_MARKERS[3]
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let ctx = RefreshTokenTestContext::new(&server)?;
+    ctx.write_auth(&AuthDotJson {
+        openai_api_key: None,
+        tokens: Some(build_tokens(INITIAL_ACCESS_TOKEN, INITIAL_REFRESH_TOKEN)),
+        last_refresh: Some(Utc::now() - Duration::days(1)),
+    })?;
+
+    let err = ctx
+        .auth_manager
+        .refresh_token()
+        .await
+        .err()
+        .context("refresh should fail")?;
+    let rendered_error = format!("{err:?}\n{err}");
+    assert_eq!(
+        err.to_string(),
+        "Failed to refresh token: 500 Internal Server Error"
+    );
+    assert_secret_markers_absent(&rendered_error);
+
+    logs_assert(|lines: &[&str]| {
+        let logs = lines.join("\n");
+        if !logs.contains("500 Internal Server Error") {
+            return Err(format!("missing sanitized refresh failure log: {logs}"));
+        }
+        for marker in SECRET_RESPONSE_MARKERS {
+            if logs.contains(marker) {
+                return Err(format!("refresh response secret leaked to logs: {marker}"));
+            }
+        }
+        Ok(())
+    });
+
+    server.verify().await;
+    Ok(())
+}
+
+#[serial_test::serial(auth_refresh)]
+#[tokio::test(flavor = "current_thread")]
+#[traced_test]
+async fn unknown_unauthorized_refresh_does_not_expose_response_secrets() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {
+                "code": format!("unrecognized-{}", SECRET_RESPONSE_MARKERS[0]),
+                "message": SECRET_RESPONSE_MARKERS[1]
+            },
+            "refresh_token": SECRET_RESPONSE_MARKERS[2],
+            "id_token": SECRET_RESPONSE_MARKERS[3]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let ctx = RefreshTokenTestContext::new(&server)?;
+    ctx.write_auth(&AuthDotJson {
+        openai_api_key: None,
+        tokens: Some(build_tokens(INITIAL_ACCESS_TOKEN, INITIAL_REFRESH_TOKEN)),
+        last_refresh: Some(Utc::now() - Duration::days(1)),
+    })?;
+
+    let err = ctx
+        .auth_manager
+        .refresh_token()
+        .await
+        .err()
+        .context("refresh should fail")?;
+    assert_eq!(err.failed_reason(), Some(RefreshTokenFailedReason::Other));
+    let rendered_error = format!("{err:?}\n{err}");
+    assert_secret_markers_absent(&rendered_error);
+
+    logs_assert(|lines: &[&str]| {
+        let logs = lines.join("\n");
+        if !logs.contains("401 Unauthorized") {
+            return Err(format!("missing sanitized refresh failure log: {logs}"));
+        }
+        for marker in SECRET_RESPONSE_MARKERS {
+            if logs.contains(marker) {
+                return Err(format!("refresh response secret leaked to logs: {marker}"));
+            }
+        }
+        Ok(())
+    });
 
     server.verify().await;
     Ok(())
@@ -613,5 +733,14 @@ fn build_tokens(access_token: &str, refresh_token: &str) -> TokenData {
         access_token: access_token.to_string(),
         refresh_token: refresh_token.to_string(),
         account_id: Some("account-id".to_string()),
+    }
+}
+
+fn assert_secret_markers_absent(text: &str) {
+    for marker in SECRET_RESPONSE_MARKERS {
+        assert!(
+            !text.contains(marker),
+            "secret leaked from refresh error: {marker}"
+        );
     }
 }
