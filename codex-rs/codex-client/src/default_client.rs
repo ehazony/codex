@@ -41,8 +41,7 @@ impl CodexHttpClient {
     where
         U: IntoUrl,
     {
-        let url_str = url.as_str().to_string();
-        CodexRequestBuilder::new(self.inner.request(method.clone(), url), method, url_str)
+        CodexRequestBuilder::new(self.inner.request(method.clone(), url), method)
     }
 }
 
@@ -51,23 +50,17 @@ impl CodexHttpClient {
 pub struct CodexRequestBuilder {
     builder: reqwest::RequestBuilder,
     method: Method,
-    url: String,
 }
 
 impl CodexRequestBuilder {
-    fn new(builder: reqwest::RequestBuilder, method: Method, url: String) -> Self {
-        Self {
-            builder,
-            method,
-            url,
-        }
+    fn new(builder: reqwest::RequestBuilder, method: Method) -> Self {
+        Self { builder, method }
     }
 
     fn map(self, f: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder) -> Self {
         Self {
             builder: f(self.builder),
             method: self.method,
-            url: self.url,
         }
     }
 
@@ -117,9 +110,7 @@ impl CodexRequestBuilder {
             Ok(response) => {
                 tracing::debug!(
                     method = %self.method,
-                    url = %self.url,
                     status = %response.status(),
-                    headers = ?response.headers(),
                     version = ?response.version(),
                     "Request completed"
                 );
@@ -130,9 +121,7 @@ impl CodexRequestBuilder {
                 let status = error.status();
                 tracing::debug!(
                     method = %self.method,
-                    url = %self.url,
                     status = status.map(|s| s.as_u16()),
-                    error = %error,
                     "Request failed"
                 );
                 Err(error)
