@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
+use std::fmt;
 use std::fmt::Debug;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -43,7 +44,7 @@ pub enum AuthCredentialsStoreMode {
 }
 
 /// Expected structure for $CODEX_HOME/auth.json.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub struct AuthDotJson {
     #[serde(rename = "OPENAI_API_KEY")]
     pub openai_api_key: Option<String>,
@@ -53,6 +54,20 @@ pub struct AuthDotJson {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for AuthDotJson {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthDotJson")
+            .field(
+                "openai_api_key",
+                &self.openai_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("tokens", &self.tokens.as_ref().map(|_| "[REDACTED]"))
+            .field("last_refresh", &self.last_refresh)
+            .finish()
+    }
 }
 
 /// Decimal file descriptor containing a single [`AuthDotJson`] JSON document.
@@ -82,9 +97,24 @@ pub(super) trait AuthStorageBackend: Debug + Send + Sync {
     fn delete(&self) -> std::io::Result<bool>;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct MemoryAuthStorage {
     auth: Arc<Mutex<Option<AuthDotJson>>>,
+}
+
+impl fmt::Debug for MemoryAuthStorage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self.auth.try_lock() {
+            Ok(auth) if auth.is_some() => "present",
+            Ok(_) => "empty",
+            Err(std::sync::TryLockError::Poisoned(_)) => "poisoned",
+            Err(std::sync::TryLockError::WouldBlock) => "locked",
+        };
+        formatter
+            .debug_struct("MemoryAuthStorage")
+            .field("auth", &state)
+            .finish()
+    }
 }
 
 impl MemoryAuthStorage {
@@ -742,6 +772,59 @@ mod tests {
                 account_id: Some(format!("{prefix}-account-id")),
             }),
             last_refresh: None,
+        }
+    }
+
+    #[test]
+    fn auth_dot_json_debug_redacts_credentials() {
+        let auth = AuthDotJson {
+            openai_api_key: Some("debug-secret-api-key".to_string()),
+            tokens: Some(TokenData {
+                id_token: IdTokenInfo {
+                    email: Some("debug-secret-email@example.com".to_string()),
+                    chatgpt_plan_type: None,
+                    chatgpt_account_id: Some("debug-secret-workspace".to_string()),
+                    raw_jwt: "debug-secret-id-token".to_string(),
+                },
+                access_token: "debug-secret-access-token".to_string(),
+                refresh_token: "debug-secret-refresh-token".to_string(),
+                account_id: Some("debug-secret-account".to_string()),
+            }),
+            last_refresh: None,
+        };
+
+        let rendered = format!("{auth:?}");
+
+        assert!(rendered.contains("AuthDotJson"));
+        assert!(rendered.contains("openai_api_key: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("tokens: Some(\"[REDACTED]\")"));
+        for secret in [
+            "debug-secret-api-key",
+            "debug-secret-email@example.com",
+            "debug-secret-workspace",
+            "debug-secret-id-token",
+            "debug-secret-access-token",
+            "debug-secret-refresh-token",
+            "debug-secret-account",
+        ] {
+            assert!(!rendered.contains(secret));
+        }
+    }
+
+    #[test]
+    fn memory_auth_storage_debug_redacts_credentials() {
+        let storage = MemoryAuthStorage::new(auth_with_prefix("debug-secret-memory"));
+
+        let rendered = format!("{storage:?}");
+
+        assert_eq!(rendered, "MemoryAuthStorage { auth: \"present\" }");
+        for secret in [
+            "debug-secret-memory-api-key",
+            "debug-secret-memory-access",
+            "debug-secret-memory-refresh",
+            "debug-secret-memory-account-id",
+        ] {
+            assert!(!rendered.contains(secret));
         }
     }
 

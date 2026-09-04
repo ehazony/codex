@@ -7,7 +7,7 @@ use serde::Serialize;
 #[cfg(test)]
 use serial_test::serial;
 use std::env;
-use std::fmt::Debug;
+use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ use codex_protocol::account::PlanType as AccountPlanType;
 use serde_json::Value;
 use thiserror::Error;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CodexAuth {
     pub mode: AuthMode,
 
@@ -43,6 +43,25 @@ pub struct CodexAuth {
     pub(crate) auth_dot_json: Arc<Mutex<Option<AuthDotJson>>>,
     storage: Arc<dyn AuthStorageBackend>,
     pub(crate) client: CodexHttpClient,
+}
+
+impl fmt::Debug for CodexAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let auth_dot_json = match self.auth_dot_json.try_lock() {
+            Ok(auth) if auth.is_some() => "present",
+            Ok(_) => "empty",
+            Err(std::sync::TryLockError::Poisoned(_)) => "poisoned",
+            Err(std::sync::TryLockError::WouldBlock) => "locked",
+        };
+        formatter
+            .debug_struct("CodexAuth")
+            .field("mode", &self.mode)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("auth_dot_json", &auth_dot_json)
+            .field("storage", &"[AUTH STORAGE]")
+            .field("client", &"[HTTP CLIENT]")
+            .finish()
+    }
 }
 
 impl PartialEq for CodexAuth {
@@ -896,6 +915,51 @@ mod tests {
     use serde::Serialize;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn codex_auth_debug_redacts_credentials() {
+        let auth_dot_json = AuthDotJson {
+            openai_api_key: Some("debug-secret-auth-json-api-key".to_string()),
+            tokens: Some(TokenData {
+                id_token: IdTokenInfo {
+                    email: Some("debug-secret-auth-email@example.com".to_string()),
+                    chatgpt_plan_type: None,
+                    chatgpt_account_id: Some("debug-secret-auth-workspace".to_string()),
+                    raw_jwt: "debug-secret-auth-id-token".to_string(),
+                },
+                access_token: "debug-secret-auth-access-token".to_string(),
+                refresh_token: "debug-secret-auth-refresh-token".to_string(),
+                account_id: Some("debug-secret-auth-account".to_string()),
+            }),
+            last_refresh: None,
+        };
+        let auth = CodexAuth {
+            mode: AuthMode::ChatGPT,
+            api_key: Some("debug-secret-codex-api-key".to_string()),
+            auth_dot_json: Arc::new(Mutex::new(Some(auth_dot_json))),
+            storage: create_auth_storage(PathBuf::new(), AuthCredentialsStoreMode::File),
+            client: crate::default_client::create_client(),
+        };
+
+        let rendered = format!("{auth:?}");
+
+        assert!(rendered.contains("CodexAuth"));
+        assert!(rendered.contains("mode: ChatGPT"));
+        assert!(rendered.contains("api_key: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("auth_dot_json: \"present\""));
+        for secret in [
+            "debug-secret-codex-api-key",
+            "debug-secret-auth-json-api-key",
+            "debug-secret-auth-email@example.com",
+            "debug-secret-auth-workspace",
+            "debug-secret-auth-id-token",
+            "debug-secret-auth-access-token",
+            "debug-secret-auth-refresh-token",
+            "debug-secret-auth-account",
+        ] {
+            assert!(!rendered.contains(secret));
+        }
+    }
 
     #[tokio::test]
     async fn refresh_without_id_token() {
