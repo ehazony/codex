@@ -47,6 +47,21 @@ use codex_core::features::Features;
 use codex_core::features::is_known_feature_key;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
+const INHERITED_AUTH_INIT_FAILED_EXIT_CODE: i32 = 8;
+
+#[ctor::ctor]
+fn pre_main() {
+    if std::env::var_os(codex_core::auth::CODEX_AUTH_FD_ENV_VAR).is_none() {
+        return;
+    }
+
+    codex_process_hardening::pre_main_hardening();
+    if let Err(error) = codex_core::auth::initialize_inherited_auth() {
+        eprintln!("ERROR: failed to initialize inherited authentication: {error}");
+        std::process::exit(INHERITED_AUTH_INIT_FAILED_EXIT_CODE);
+    }
+}
+
 /// Codex CLI
 ///
 /// If no subcommand is specified, options will be forwarded to the interactive CLI.

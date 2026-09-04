@@ -11,10 +11,18 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::io::Write;
 #[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::fd::FromRawFd;
+#[cfg(unix)]
+use std::os::fd::RawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use tracing::warn;
 
 use crate::token_data::TokenData;
@@ -47,6 +55,14 @@ pub struct AuthDotJson {
     pub last_refresh: Option<DateTime<Utc>>,
 }
 
+/// Decimal file descriptor containing a single [`AuthDotJson`] JSON document.
+///
+/// The lane runner uses this process-start boundary so provider tool commands do not need access
+/// to a credential file. Codex removes the variable and closes the descriptor while loading it.
+pub const CODEX_AUTH_FD_ENV_VAR: &str = "CODEX_AUTH_FD";
+
+static INHERITED_AUTH_STORAGE: OnceLock<Option<Arc<dyn AuthStorageBackend>>> = OnceLock::new();
+
 pub(super) fn get_auth_file(codex_home: &Path) -> PathBuf {
     codex_home.join("auth.json")
 }
@@ -64,6 +80,168 @@ pub(super) trait AuthStorageBackend: Debug + Send + Sync {
     fn load(&self) -> std::io::Result<Option<AuthDotJson>>;
     fn save(&self, auth: &AuthDotJson) -> std::io::Result<()>;
     fn delete(&self) -> std::io::Result<bool>;
+}
+
+#[derive(Clone, Debug)]
+struct MemoryAuthStorage {
+    auth: Arc<Mutex<Option<AuthDotJson>>>,
+}
+
+impl MemoryAuthStorage {
+    fn new(auth: AuthDotJson) -> Self {
+        Self {
+            auth: Arc::new(Mutex::new(Some(auth))),
+        }
+    }
+
+    fn lock(&self) -> std::io::Result<std::sync::MutexGuard<'_, Option<AuthDotJson>>> {
+        self.auth
+            .lock()
+            .map_err(|_| std::io::Error::other("inherited auth storage lock is poisoned"))
+    }
+}
+
+impl AuthStorageBackend for MemoryAuthStorage {
+    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+        Ok(self.lock()?.clone())
+    }
+
+    fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+        *self.lock()? = Some(auth.clone());
+        Ok(())
+    }
+
+    fn delete(&self) -> std::io::Result<bool> {
+        Ok(self.lock()?.take().is_some())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FailedAuthStorage {
+    kind: std::io::ErrorKind,
+    message: Arc<str>,
+}
+
+impl FailedAuthStorage {
+    fn new(error: std::io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            message: error.to_string().into(),
+        }
+    }
+
+    fn error(&self) -> std::io::Error {
+        std::io::Error::new(self.kind, self.message.to_string())
+    }
+}
+
+impl AuthStorageBackend for FailedAuthStorage {
+    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+        Err(self.error())
+    }
+
+    fn save(&self, _auth: &AuthDotJson) -> std::io::Result<()> {
+        Err(self.error())
+    }
+
+    fn delete(&self) -> std::io::Result<bool> {
+        Err(self.error())
+    }
+}
+
+fn initialize_inherited_auth_storage() -> Option<Arc<dyn AuthStorageBackend>> {
+    initialize_inherited_auth_storage_from(CODEX_AUTH_FD_ENV_VAR)
+}
+
+pub(super) fn initialize_inherited_auth_storage_early() -> std::io::Result<()> {
+    initialize_inherited_auth_storage_early_from(&INHERITED_AUTH_STORAGE, CODEX_AUTH_FD_ENV_VAR)
+}
+
+fn initialize_inherited_auth_storage_early_from(
+    storage: &OnceLock<Option<Arc<dyn AuthStorageBackend>>>,
+    env_var: &str,
+) -> std::io::Result<()> {
+    match storage.get_or_init(|| initialize_inherited_auth_storage_from(env_var)) {
+        Some(storage) => storage.load().map(drop),
+        None => Ok(()),
+    }
+}
+
+fn initialize_inherited_auth_storage_from(env_var: &str) -> Option<Arc<dyn AuthStorageBackend>> {
+    match take_auth_from_inherited_fd_env(env_var) {
+        Ok(Some(auth)) => Some(Arc::new(MemoryAuthStorage::new(auth))),
+        Ok(None) => None,
+        Err(error) => Some(Arc::new(FailedAuthStorage::new(error))),
+    }
+}
+
+fn take_auth_from_inherited_fd_env(env_var: &str) -> std::io::Result<Option<AuthDotJson>> {
+    let Some(fd_value) = std::env::var_os(env_var) else {
+        return Ok(None);
+    };
+
+    // SAFETY: the lane runner passes this variable before Codex starts, and this is the first auth
+    // storage initialization. No other thread is allowed to mutate this process variable.
+    unsafe {
+        std::env::remove_var(env_var);
+    }
+
+    #[cfg(unix)]
+    {
+        let fd_value = fd_value.into_string().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{env_var} must contain a decimal file descriptor"),
+            )
+        })?;
+        let fd: RawFd = fd_value.parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{env_var} must contain a decimal file descriptor"),
+            )
+        })?;
+        if fd < 3 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{env_var} must refer to a file descriptor greater than 2"),
+            ));
+        }
+
+        // Check the descriptor before taking ownership so `from_raw_fd` receives a valid FD.
+        // SAFETY: `fcntl(F_GETFD)` only queries the caller-owned descriptor and does not mutate it.
+        let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if descriptor_flags == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // SAFETY: the successful `fcntl` above established that this controller-supplied FD is
+        // valid. This function consumes its ownership exactly once; dropping `file` closes it on
+        // both the success and deserialization-error paths.
+        let file = unsafe { File::from_raw_fd(fd) };
+        // SAFETY: `file` owns a valid descriptor. Mark it close-on-exec immediately so a concurrent
+        // child process cannot inherit it while the bounded credential payload is being parsed.
+        if unsafe {
+            libc::fcntl(
+                file.as_raw_fd(),
+                libc::F_SETFD,
+                descriptor_flags | libc::FD_CLOEXEC,
+            )
+        } == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let auth = serde_json::from_reader(file).map_err(std::io::Error::other)?;
+        Ok(Some(auth))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = fd_value;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("{env_var} is only supported on Unix"),
+        ))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -260,6 +438,13 @@ pub(super) fn create_auth_storage(
     codex_home: PathBuf,
     mode: AuthCredentialsStoreMode,
 ) -> Arc<dyn AuthStorageBackend> {
+    if let Some(storage) = INHERITED_AUTH_STORAGE
+        .get_or_init(initialize_inherited_auth_storage)
+        .clone()
+    {
+        return storage;
+    }
+
     let keyring_store: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
     create_auth_storage_with_keyring_store(codex_home, mode, keyring_store)
 }
@@ -286,10 +471,134 @@ mod tests {
     use base64::Engine;
     use pretty_assertions::assert_eq;
     use serde_json::json;
+    #[cfg(unix)]
+    use serial_test::serial;
     use tempfile::tempdir;
 
     use codex_keyring_store::tests::MockKeyringStore;
     use keyring::Error as KeyringError;
+
+    #[cfg(unix)]
+    struct TestEnvVarGuard {
+        key: &'static str,
+    }
+
+    #[cfg(unix)]
+    impl TestEnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            // SAFETY: these tests use a unique variable and serialize all tests that mutate it.
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestEnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: these tests use a unique variable and serialize all tests that mutate it.
+            unsafe {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn auth_pipe() -> std::io::Result<(RawFd, File)> {
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` points to two writable RawFd slots as required by `pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // SAFETY: a successful `pipe` call returned ownership of both descriptors. The returned
+        // read descriptor is transferred to the function under test, and `writer` owns the write
+        // descriptor.
+        let writer = unsafe { File::from_raw_fd(fds[1]) };
+        Ok((fds[0], writer))
+    }
+
+    #[cfg(unix)]
+    fn assert_fd_is_closed(fd: RawFd) {
+        // SAFETY: querying a closed descriptor is supported and returns EBADF.
+        let status = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!(status, -1);
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(inherited_auth_fd)]
+    fn inherited_fd_is_consumed_before_tool_startup_without_auth_file() -> anyhow::Result<()> {
+        const TEST_AUTH_FD_ENV_VAR: &str = "CODEX_TEST_AUTH_FD";
+        let codex_home = tempdir()?;
+        let expected = AuthDotJson {
+            openai_api_key: None,
+            tokens: Some(TokenData {
+                id_token: id_token_with_prefix("inherited"),
+                access_token: "test-access".to_string(),
+                refresh_token: "test-refresh".to_string(),
+                account_id: Some("test-account".to_string()),
+            }),
+            last_refresh: Some(Utc::now()),
+        };
+        let serialized = serde_json::to_vec(&expected)?;
+        let (read_fd, mut writer) = auth_pipe()?;
+        writer.write_all(&serialized)?;
+        drop(writer);
+        let _env_guard = TestEnvVarGuard::set(TEST_AUTH_FD_ENV_VAR, &read_fd.to_string());
+
+        let inherited_storage = OnceLock::new();
+        initialize_inherited_auth_storage_early_from(&inherited_storage, TEST_AUTH_FD_ENV_VAR)?;
+        let storage = inherited_storage
+            .get()
+            .and_then(Option::as_ref)
+            .expect("inherited auth storage should be selected");
+        let loaded = storage.load()?.expect("inherited auth should be present");
+
+        assert_eq!(std::env::var_os(TEST_AUTH_FD_ENV_VAR), None);
+        assert_fd_is_closed(read_fd);
+        assert_eq!(loaded, expected);
+
+        let mut refreshed = expected;
+        refreshed.last_refresh = Some(Utc::now());
+        storage.save(&refreshed)?;
+        assert_eq!(storage.load()?, Some(refreshed));
+        assert!(
+            !get_auth_file(codex_home.path()).exists(),
+            "in-memory auth updates must not create auth.json"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(inherited_auth_fd)]
+    fn inherited_fd_is_closed_when_auth_json_is_invalid() -> anyhow::Result<()> {
+        const TEST_AUTH_FD_ENV_VAR: &str = "CODEX_TEST_INVALID_AUTH_FD";
+        let contents = b"not-json";
+        let (read_fd, mut writer) = auth_pipe()?;
+        writer.write_all(contents)?;
+        drop(writer);
+        let _env_guard = TestEnvVarGuard::set(TEST_AUTH_FD_ENV_VAR, &read_fd.to_string());
+
+        let inherited_storage = OnceLock::new();
+        initialize_inherited_auth_storage_early_from(&inherited_storage, TEST_AUTH_FD_ENV_VAR)
+            .expect_err("invalid inherited auth should fail closed");
+        let storage = inherited_storage
+            .get()
+            .and_then(Option::as_ref)
+            .expect("inherited auth storage should be selected");
+        storage
+            .load()
+            .expect_err("invalid inherited auth should fail closed");
+
+        assert_eq!(std::env::var_os(TEST_AUTH_FD_ENV_VAR), None);
+        assert_fd_is_closed(read_fd);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn file_storage_load_returns_auth_dot_json() -> anyhow::Result<()> {

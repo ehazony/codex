@@ -2,6 +2,9 @@
 
 This file tracks fork-specific changes and the reasons for each change.
 
+## 2026-09-04
+- Added one-shot `CODEX_AUTH_FD` loading backed by process memory (reason: keep lane-runner ChatGPT credentials inaccessible to generated tool commands and avoid creating `auth.json`).
+
 ## 2026-01-19
 - Added `select_skill` to tool list expectations in unit/integration tests (reason: tool is always registered, tests were stale).
 - Switched Forge Flow config + credentials to repo-local `./.forge-flow/` paths (reason: reduce global conflicts and keep fork config per-repo).

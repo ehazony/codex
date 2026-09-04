@@ -19,7 +19,9 @@ use codex_protocol::config_types::ForcedLoginMethod;
 pub use crate::auth::storage::AuthCredentialsStoreMode;
 pub use crate::auth::storage::AuthDotJson;
 use crate::auth::storage::AuthStorageBackend;
+pub use crate::auth::storage::CODEX_AUTH_FD_ENV_VAR;
 use crate::auth::storage::create_auth_storage;
+use crate::auth::storage::initialize_inherited_auth_storage_early;
 use crate::config::Config;
 use crate::error::RefreshTokenFailedError;
 use crate::error::RefreshTokenFailedReason;
@@ -210,6 +212,14 @@ pub fn read_codex_api_key_from_env() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// Consume an inherited lane-runner auth descriptor before runtime initialization.
+///
+/// When [`CODEX_AUTH_FD_ENV_VAR`] is absent, this records that inherited authentication is not in
+/// use and leaves the configured credential-store behavior unchanged.
+pub fn initialize_inherited_auth() -> std::io::Result<()> {
+    initialize_inherited_auth_storage_early()
 }
 
 /// Delete the auth.json file inside `codex_home` if it exists. Returns `Ok(true)`
